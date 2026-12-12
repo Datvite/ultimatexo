@@ -1,0 +1,13 @@
+node_modules/
+.next/
+.vercel/
+out/
+dist/
+data/*.db
+data/*.db-wal
+data/*.db-shm
+!data/puzzles.seed.json
+.env*.local
+npm-debug.log*
+*.tsbuildinfo
+next-env.d.ts

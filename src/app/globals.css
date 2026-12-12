@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+:root {
+  --bg-app: #262421;
+  --bg-sidebar: #211f1c;
+  --bg-panel: #302e2b;
+  --bg-panel-elevated: #3c3935;
+  --bg-panel-hover: #45423d;
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+
+  --text-primary: #f1f0ee;
+  --text-secondary: #bab7b2;
+  --text-muted: #8b8882;
+
+  --accent-green: #81b64c;
+  --accent-green-hover: #96cb5e;
+  --accent-green-dim: rgba(129, 182, 76, 0.16);
+  --accent-gold: #f5b642;
+  --accent-blue: #5c8bb0;
+  --accent-red: #ca3431;
+
+  --color-x: #e56b55;
+  --color-x-soft: rgba(229, 107, 85, 0.18);
+  --color-o: #5bb2e6;
+  --color-o-soft: rgba(91, 178, 230, 0.18);
+
+  /* Classification colors */
+  --cls-brilliant: #1baca6;
+  --cls-great: #5c8bb0;
+  --cls-best: #96bc4b;
+  --cls-excellent: #96bc4b;
+  --cls-good: #95af8a;
+  --cls-book: #a88865;
+  --cls-inaccuracy: #f7c631;
+  --cls-mistake: #e68a2e;
+  --cls-miss: #ff6b6b;
+  --cls-blunder: #ca3431;
+
+  /* Default board theme: Classic Chess.com Green & Cream */
+  --board-frame: #201e1b;
+  --board-cell-light: #3c3934;
+  --board-cell-dark: #33302c;
+  --board-cell-hover: #4c4841;
+  --board-sub-bg: #2b2925;
+  --board-active-ring: #81b64c;
+  --board-active-glow: rgba(129, 182, 76, 0.24);
+  --board-last-move: rgba(245, 182, 66, 0.24);
+  --board-route-warn: rgba(230, 138, 46, 0.26);
+  --board-grid-macro: rgba(255, 255, 255, 0.22);
+  --board-grid-local: rgba(255, 255, 255, 0.08);
+}
+
+[data-board-theme="tournament"] {
+  --board-frame: #1c2420;
+  --board-cell-light: #35473a;
+  --board-cell-dark: #2c3b30;
+  --board-cell-hover: #425948;
+  --board-sub-bg: #243027;
+  --board-active-ring: #a3d160;
+  --board-active-glow: rgba(163, 209, 96, 0.28);
+  --board-last-move: rgba(247, 236, 114, 0.26);
+  --board-grid-macro: rgba(212, 232, 204, 0.24);
+  --board-grid-local: rgba(212, 232, 204, 0.09);
+}
+
+[data-board-theme="obsidian"] {
+  --board-frame: #161922;
+  --board-cell-light: #262c3d;
+  --board-cell-dark: #1e2331;
+  --board-cell-hover: #31394f;
+  --board-sub-bg: #181c27;
+  --board-active-ring: #38bdf8;
+  --board-active-glow: rgba(56, 189, 248, 0.25);
+  --board-last-move: rgba(250, 204, 21, 0.22);
+  --board-grid-macro: rgba(148, 163, 184, 0.25);
+  --board-grid-local: rgba(148, 163, 184, 0.08);
+}
+
+[data-board-theme="walnut"] {
+  --board-frame: #221812;
+  --board-cell-light: #4a3525;
+  --board-cell-dark: #3b291d;
+  --board-cell-hover: #5b422f;
+  --board-sub-bg: #2e2017;
+  --board-active-ring: #eab308;
+  --board-active-glow: rgba(234, 179, 8, 0.25);
+  --board-last-move: rgba(251, 191, 36, 0.26);
+  --board-grid-macro: rgba(245, 222, 179, 0.24);
+  --board-grid-local: rgba(245, 222, 179, 0.09);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: var(--font-sans), system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  margin: 0;
+  padding: 0;
+}
+
+.font-mono-tabular {
+  font-family: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom slim scrollbars matching dark studio aesthetic */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.14);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+
+@keyframes popIn {
+  0% {
+    transform: scale(0.76);
+    opacity: 0;
+  }
+  70% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes drawStroke {
+  from {
+    stroke-dashoffset: 180;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.animate-piece-pop {
+  animation: popIn 170ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.animate-win-line {
+  stroke-dasharray: 180;
+  stroke-dashoffset: 0;
+  animation: drawStroke 320ms ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-piece-pop,
+  .animate-win-line {
+    animation: none !important;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}
