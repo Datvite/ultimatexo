@@ -7,6 +7,7 @@ import { Move, RecordedMove } from '@/engine/types';
 import { getDb } from '@/server/db';
 import { applyUserRatingUpdate } from '@/server/elo';
 import { getRequestUser } from '@/server/requestAuth';
+import { kvSet } from '@/server/sharedStore';
 
 function formatGameRow(row: Record<string, unknown>) {
   return {
@@ -189,8 +190,10 @@ export async function POST(req: Request) {
     );
 
     const savedRow = db.prepare('SELECT * FROM games WHERE id = ?').get(gameId)!;
+    const formatted = formatGameRow(savedRow);
+    await kvSet(`game:record:${gameId}`, formatted, 24 * 3600);
     return NextResponse.json({
-      game: formatGameRow(savedRow),
+      game: formatted,
       eloDelta: userEloDelta,
       newElo: newUserElo,
     });

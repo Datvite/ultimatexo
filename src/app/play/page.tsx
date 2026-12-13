@@ -1,8 +1,9 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import {
+  Bot,
   Check,
   Copy,
   Flag,
@@ -15,14 +16,18 @@ import {
 } from 'lucide-react';
 import { MoveList } from '@/components/MoveList';
 import { PlayerBanner } from '@/components/PlayerBanner';
-import { useAuth, useSocket } from '@/components/providers';
+import { useAuth } from '@/components/providers';
 import { soundFX } from '@/components/SoundEffects';
 import { UltimateBoard } from '@/components/UltimateBoard';
 import { formatMove } from '@/engine/notation';
 import { applyMove, countBoardsWon, createInitialState } from '@/engine/rules';
 import { GameState, Move, RecordedMove } from '@/engine/types';
 import { cn } from '@/lib/utils';
-import type { OnlineTimeControlKey } from '@/server/realtime/liveGames';
+import type {
+  OnlineMatchRecord,
+  OnlinePlayerSlot,
+  OnlineTimeControlKey,
+} from '@/server/onlineStore';
 
 const TIME_CONTROLS: {
   id: OnlineTimeControlKey;
@@ -35,32 +40,39 @@ const TIME_CONTROLS: {
   { id: 'rapid_10_0', label: '10 min', tag: 'Rapid' },
 ];
 
-interface OnlineSlot {
-  userId: string;
-  username: string;
-  elo: number;
-  avatarColor: string;
+const QUEUE_FALLBACK_SEC = 5;
+
+function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') return 'ssr_client';
+  const existing = sessionStorage.getItem('uxo_tab_client_id');
+  if (existing) return existing;
+  const fresh = `cli_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+  sessionStorage.setItem('uxo_tab_client_id', fresh);
+  return fresh;
 }
 
 export default function PlayOnlinePage() {
   const { user, refreshUser } = useAuth();
-  const { socket, connected } = useSocket();
+  const [clientId, setClientId] = useState<string>('cli_init');
 
   const [tab, setTab] = useState<'online' | 'friend' | 'local'>('online');
   const [selectedTc, setSelectedTc] = useState<OnlineTimeControlKey>('blitz_3_0');
   const [rated, setRated] = useState(true);
 
   const [phase, setPhase] = useState<'lobby' | 'queued' | 'waiting_room' | 'playing' | 'gameover'>('lobby');
+  const [ticketId, setTicketId] = useState<string | null>(null);
+  const [queueCountdown, setQueueCountdown] = useState(QUEUE_FALLBACK_SEC);
   const [roomCode, setRoomCode] = useState('');
   const [joinCodeInput, setJoinCodeInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
 
   // Active match state
   const [gameId, setGameId] = useState<string | null>(null);
   const [yourSide, setYourSide] = useState<'X' | 'O'>('X');
-  const [playerX, setPlayerX] = useState<OnlineSlot | null>(null);
-  const [playerO, setPlayerO] = useState<OnlineSlot | null>(null);
+  const [playerX, setPlayerX] = useState<OnlinePlayerSlot | null>(null);
+  const [playerO, setPlayerO] = useState<OnlinePlayerSlot | null>(null);
   const [moves, setMoves] = useState<RecordedMove[]>([]);
   const [viewPly, setViewPly] = useState(0);
   const [clockXMs, setClockXMs] = useState(180_000);
@@ -72,7 +84,13 @@ export default function PlayOnlinePage() {
   const [eloDeltaX, setEloDeltaX] = useState(0);
   const [eloDeltaO, setEloDeltaO] = useState(0);
   const [isLocalMode, setIsLocalMode] = useState(false);
+
   const lastTickSoundRef = useRef(0);
+  const prevMoveLenRef = useRef(0);
+
+  useEffect(() => {
+    setClientId(getOrCreateClientId());
+  }, []);
 
   const states = useMemo(() => {
     const arr: GameState[] = [createInitialState()];
@@ -88,7 +106,196 @@ export default function PlayOnlinePage() {
   const displayState = states[Math.min(viewPly, states.length - 1)];
   const boardsWon = countBoardsWon(displayState);
 
-  // Client-side smooth clock display between server updates
+  const applyServerMatch = useCallback(
+    (match: OnlineMatchRecord, sideOverride?: 'X' | 'O') => {
+      if (sideOverride) setYourSide(sideOverride);
+      setGameId(match.id);
+      setPlayerX(match.playerX);
+      setPlayerO(match.playerO);
+      setClockXMs(match.clockXMs);
+      setClockOMs(match.clockOMs);
+      setDrawOfferedBy(match.drawOfferFrom);
+      setChatMessages(match.chat);
+
+      if (match.moves.length !== prevMoveLenRef.current) {
+        if (match.moves.length > prevMoveLenRef.current) {
+          soundFX.playMove();
+        }
+        prevMoveLenRef.current = match.moves.length;
+        setMoves(match.moves);
+        setViewPly(match.moves.length);
+      }
+
+      if (match.status === 'finished') {
+        setEloDeltaX(match.eloDeltaX);
+        setEloDeltaO(match.eloDeltaO);
+        const term = (match.termination ?? 'finished').replace('_', ' ');
+        setResultText(
+          match.result === 'draw' ? `Game Drawn (${term})` : `${match.result} Won by ${term}`
+        );
+        setPhase((prev) => {
+          if (prev !== 'gameover') {
+            soundFX.playWin();
+            void refreshUser();
+          }
+          return 'gameover';
+        });
+      }
+    },
+    [refreshUser]
+  );
+
+  const enterMatchedGame = useCallback(
+    (match: OnlineMatchRecord, side: 'X' | 'O') => {
+      setErrorMsg(null);
+      setIsLocalMode(false);
+      setTicketId(null);
+      prevMoveLenRef.current = match.moves.length;
+      setMoves(match.moves);
+      setViewPly(match.moves.length);
+      setEloDeltaX(0);
+      setEloDeltaO(0);
+      setResultText('');
+      applyServerMatch(match, side);
+      setPhase('playing');
+      soundFX.playCapture();
+    },
+    [applyServerMatch]
+  );
+
+  // Trigger Rival Bot fallback automatically after 5s waiting in queue
+  const triggerBotFallback = useCallback(async () => {
+    try {
+      const res = await fetch('/api/online/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'bot_fallback',
+          timeControl: selectedTc,
+          rated,
+          clientId,
+          ticketId,
+        }),
+      });
+      const data = (await res.json()) as {
+        status?: string;
+        yourSide?: 'X' | 'O';
+        match?: OnlineMatchRecord;
+        error?: string;
+      };
+      if (data.status === 'matched' && data.match && data.yourSide) {
+        enterMatchedGame(data.match, data.yourSide);
+      } else if (data.error) {
+        setErrorMsg(data.error);
+        setPhase('lobby');
+      }
+    } catch {
+      setErrorMsg('Failed to connect to matchmaking service.');
+      setPhase('lobby');
+    }
+  }, [selectedTc, rated, clientId, ticketId, enterMatchedGame]);
+
+  // Queue polling + 5s auto Rival Bot countdown
+  useEffect(() => {
+    if (phase !== 'queued' || !ticketId) return;
+    let cancelled = false;
+
+    const pollInterval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          `/api/online/queue?ticketId=${encodeURIComponent(ticketId)}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json()) as {
+          status: 'queued' | 'matched' | 'expired';
+          waitedMs?: number;
+          yourSide?: 'X' | 'O';
+          match?: OnlineMatchRecord;
+        };
+        if (cancelled) return;
+        if (data.status === 'matched' && data.match && data.yourSide) {
+          enterMatchedGame(data.match, data.yourSide);
+        } else if (data.status === 'queued') {
+          const waitedSec = Math.floor((data.waitedMs ?? 0) / 1000);
+          const left = Math.max(0, QUEUE_FALLBACK_SEC - waitedSec);
+          setQueueCountdown(left);
+          if (left <= 0) {
+            clearInterval(pollInterval);
+            void triggerBotFallback();
+          }
+        }
+      } catch {
+        // retry next tick
+      }
+    }, 850);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollInterval);
+    };
+  }, [phase, ticketId, enterMatchedGame, triggerBotFallback]);
+
+  // Private friend room polling
+  useEffect(() => {
+    if (phase !== 'waiting_room' || !roomCode) return;
+    let cancelled = false;
+
+    const pollInterval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          `/api/online/room?code=${encodeURIComponent(roomCode)}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json()) as {
+          status: 'waiting' | 'matched' | 'not_found';
+          yourSide?: 'X' | 'O';
+          match?: OnlineMatchRecord;
+        };
+        if (cancelled) return;
+        if (data.status === 'matched' && data.match && data.yourSide) {
+          enterMatchedGame(data.match, data.yourSide);
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollInterval);
+    };
+  }, [phase, roomCode, enterMatchedGame]);
+
+  // Active match sync polling (moves, clocks, chat, opponent actions)
+  useEffect(() => {
+    if (phase !== 'playing' || isLocalMode || !gameId) return;
+    let cancelled = false;
+
+    const pollInterval = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(`/api/online/match/${encodeURIComponent(gameId)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { match?: OnlineMatchRecord };
+        if (data.match && !cancelled) {
+          applyServerMatch(data.match);
+        }
+      } catch {
+        // ignore transient error
+      }
+    }, 700);
+
+    return () => {
+      cancelled = true;
+      clearInterval(pollInterval);
+    };
+  }, [phase, isLocalMode, gameId, applyServerMatch]);
+
+  // Smooth local clock interpolation between server polls
   useEffect(() => {
     if (phase !== 'playing' || isLocalMode || moves.length === 0) return;
     const interval = setInterval(() => {
@@ -115,121 +322,121 @@ export default function PlayOnlinePage() {
     return () => clearInterval(interval);
   }, [phase, isLocalMode, moves.length, liveState.turn, yourSide]);
 
-  // Socket.IO event wiring
-  useEffect(() => {
-    if (!socket) return;
+  const handleFindOnlineOpponent = async () => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/online/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join',
+          timeControl: selectedTc,
+          rated,
+          clientId,
+        }),
+      });
+      const data = (await res.json()) as {
+        status?: 'queued' | 'matched';
+        ticketId?: string;
+        yourSide?: 'X' | 'O';
+        match?: OnlineMatchRecord;
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error ?? 'Could not join matchmaking queue.');
+        return;
+      }
+      if (data.status === 'matched' && data.match && data.yourSide) {
+        enterMatchedGame(data.match, data.yourSide);
+      } else if (data.ticketId) {
+        setTicketId(data.ticketId);
+        setQueueCountdown(QUEUE_FALLBACK_SEC);
+        setPhase('queued');
+      }
+    } catch {
+      setErrorMsg('Network error starting matchmaking.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
-    const onQueued = () => {
-      setErrorMsg(null);
-      setPhase('queued');
-    };
+  const handleCancelQueue = async () => {
+    const t = ticketId;
+    setTicketId(null);
+    setPhase('lobby');
+    await fetch('/api/online/queue', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'leave',
+        ticketId: t,
+        timeControl: selectedTc,
+        rated,
+      }),
+    }).catch(() => {});
+  };
 
-    const onRoomCreated = (data: { code: string }) => {
-      setErrorMsg(null);
+  const handleCreateRoom = async () => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/online/room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'create',
+          timeControl: selectedTc,
+          rated,
+          clientId,
+        }),
+      });
+      const data = (await res.json()) as { code?: string; error?: string };
+      if (!res.ok || !data.code) {
+        setErrorMsg(data.error ?? 'Failed to create room.');
+        return;
+      }
       setRoomCode(data.code);
       setPhase('waiting_room');
-    };
+    } catch {
+      setErrorMsg('Network error creating room.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
-    const onMatched = (data: {
-      gameId: string;
-      yourSide: 'X' | 'O';
-      playerX: OnlineSlot;
-      playerO: OnlineSlot;
-      moves: RecordedMove[];
-      clockXMs: number;
-      clockOMs: number;
-    }) => {
-      setErrorMsg(null);
-      setIsLocalMode(false);
-      setGameId(data.gameId);
-      setYourSide(data.yourSide);
-      setPlayerX(data.playerX);
-      setPlayerO(data.playerO);
-      setMoves(data.moves);
-      setViewPly(data.moves.length);
-      setClockXMs(data.clockXMs);
-      setClockOMs(data.clockOMs);
-      setDrawOfferedBy(null);
-      setChatMessages([]);
-      setResultText('');
-      setEloDeltaX(0);
-      setEloDeltaO(0);
-      setPhase('playing');
-      soundFX.playCapture();
-    };
-
-    const onState = (data: {
-      gameId: string;
-      moves: RecordedMove[];
-      clockXMs: number;
-      clockOMs: number;
-      drawOfferFrom: 'X' | 'O' | null;
-    }) => {
-      setMoves(data.moves);
-      setViewPly(data.moves.length);
-      setClockXMs(data.clockXMs);
-      setClockOMs(data.clockOMs);
-      setDrawOfferedBy(data.drawOfferFrom);
-      soundFX.playMove();
-    };
-
-    const onDrawOffered = (data: { from: 'X' | 'O' }) => {
-      setDrawOfferedBy(data.from);
-    };
-
-    const onChat = (data: { sender: string; text: string }) => {
-      setChatMessages((prev) => [...prev, data]);
-    };
-
-    const onGameOver = (data: {
-      gameId: string;
-      result: 'X' | 'O' | 'draw';
-      termination: string;
-      eloDeltaX: number;
-      eloDeltaO: number;
-      clockXMs: number;
-      clockOMs: number;
-    }) => {
-      setGameId(data.gameId);
-      setClockXMs(data.clockXMs);
-      setClockOMs(data.clockOMs);
-      setEloDeltaX(data.eloDeltaX);
-      setEloDeltaO(data.eloDeltaO);
-      setPhase('gameover');
-
-      const label =
-        data.result === 'draw'
-          ? `Game Drawn (${data.termination})`
-          : `${data.result} Won by ${data.termination.replace('_', ' ')}`;
-      setResultText(label);
-      soundFX.playWin();
-      void refreshUser();
-    };
-
-    const onError = (data: { message: string }) => {
-      setErrorMsg(data.message);
-    };
-
-    socket.on('online:queued', onQueued);
-    socket.on('online:room_created', onRoomCreated);
-    socket.on('online:matched', onMatched);
-    socket.on('online:state', onState);
-    socket.on('online:draw_offered', onDrawOffered);
-    socket.on('online:chat_msg', onChat);
-    socket.on('online:game_over', onGameOver);
-    socket.on('online:error', onError);
-
-    return () => {
-      socket.off('online:queued', onQueued);
-      socket.off('online:room_created', onRoomCreated);
-      socket.off('online:matched', onMatched);
-      socket.off('online:state', onState);
-      socket.off('online:draw_offered', onDrawOffered);
-      socket.off('online:chat_msg', onChat);
-      socket.off('online:game_over', onGameOver);
-      socket.off('online:error', onError);
-    };
-  }, [socket, refreshUser]);
+  const handleJoinRoom = async () => {
+    const code = joinCodeInput.trim().toUpperCase();
+    if (!code) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/online/room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          action: 'join',
+          code,
+          clientId,
+        }),
+      });
+      const data = (await res.json()) as {
+        status?: string;
+        yourSide?: 'X' | 'O';
+        match?: OnlineMatchRecord;
+        error?: string;
+      };
+      if (!res.ok || !data.match || !data.yourSide) {
+        setErrorMsg(data.error ?? 'Could not join challenge room.');
+        return;
+      }
+      enterMatchedGame(data.match, data.yourSide);
+    } catch {
+      setErrorMsg('Network error joining room.');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const startLocalPassAndPlay = () => {
     setErrorMsg(null);
@@ -237,23 +444,42 @@ export default function PlayOnlinePage() {
     setGameId(null);
     setYourSide('X');
     setPlayerX({
+      clientId: 'local_x',
       userId: user?.id ?? 'local_x',
       username: user ? `${user.username} (X)` : 'Player X',
       elo: user?.eloRapid ?? 1200,
       avatarColor: user?.avatarColor ?? '#e56b55',
     });
     setPlayerO({
+      clientId: 'local_o',
       userId: 'local_o',
       username: 'Player O (Local)',
       elo: 1200,
       avatarColor: '#5bb2e6',
     });
+    prevMoveLenRef.current = 0;
     setMoves([]);
     setViewPly(0);
     setResultText('');
     setEloDeltaX(0);
     setEloDeltaO(0);
     setPhase('playing');
+  };
+
+  const sendMatchAction = async (
+    action: 'move' | 'resign' | 'draw_offer' | 'draw_accept' | 'chat',
+    extra?: { move?: Move; text?: string }
+  ) => {
+    if (!gameId) return;
+    const res = await fetch(`/api/online/match/${encodeURIComponent(gameId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, action, ...extra }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { match?: OnlineMatchRecord };
+      if (data.match) applyServerMatch(data.match);
+    }
   };
 
   const handleBoardClick = async (move: Move) => {
@@ -272,6 +498,7 @@ export default function PlayOnlinePage() {
           notation: formatMove(move),
         },
       ];
+      prevMoveLenRef.current = nextMoves.length;
       setMoves(nextMoves);
       setViewPly(nextMoves.length);
       soundFX.playMove();
@@ -308,9 +535,9 @@ export default function PlayOnlinePage() {
     const isMyTurn =
       (liveState.turn === 1 && yourSide === 'X') ||
       (liveState.turn === -1 && yourSide === 'O');
-    if (!isMyTurn || !socket || !gameId) return;
+    if (!isMyTurn || !gameId) return;
 
-    socket.emit('online:move', { gameId, move });
+    await sendMatchAction('move', { move });
   };
 
   const topSide = yourSide === 'X' ? 'O' : 'X';
@@ -341,10 +568,20 @@ export default function PlayOnlinePage() {
                 ((liveState.turn === 1 && topSide === 'X') ||
                   (liveState.turn === -1 && topSide === 'O'))
               }
+              isBot={Boolean(topPlayer.isBot)}
+              botId={topPlayer.botId}
               avatarColor={topPlayer.avatarColor}
               clockMs={isLocalMode ? null : topSide === 'X' ? clockXMs : clockOMs}
               eloDelta={
                 phase === 'gameover' ? (topSide === 'X' ? eloDeltaX : eloDeltaO) : null
+              }
+              thinkingText={
+                phase === 'playing' &&
+                topPlayer.isBot &&
+                ((liveState.turn === 1 && topSide === 'X') ||
+                  (liveState.turn === -1 && topSide === 'O'))
+                  ? 'Thinking...'
+                  : null
               }
             />
           )}
@@ -418,15 +655,8 @@ export default function PlayOnlinePage() {
                   <Swords className="w-5 h-5 text-[var(--accent-green)]" />
                   <h1 className="text-lg font-extrabold text-white">Play Arena</h1>
                 </div>
-                <span
-                  className={cn(
-                    'text-[11px] font-semibold px-2 py-0.5 rounded-full',
-                    connected
-                      ? 'bg-[var(--accent-green-dim)] text-[var(--accent-green)]'
-                      : 'bg-[#5c8bb0]/20 text-[#93c5fd]'
-                  )}
-                >
-                  {connected ? 'Live Server Ready' : 'Local Pass & Play Ready'}
+                <span className="text-[11px] font-semibold px-2.5 py-0.5 rounded-full bg-[var(--accent-green-dim)] text-[var(--accent-green)]">
+                  Online Arena Ready
                 </span>
               </div>
 
@@ -514,32 +744,38 @@ export default function PlayOnlinePage() {
                     <div className="rounded-xl bg-[var(--bg-sidebar)] p-4 text-center space-y-3 border border-[var(--accent-green)]/40">
                       <Loader2 className="w-6 h-6 animate-spin text-[var(--accent-green)] mx-auto" />
                       <div className="text-sm font-bold text-white">
-                        Searching for opponent ({selectedTc.replace('_', ' ')})...
+                        Searching for opponent ({selectedTc.replace(/_/g, ' ')})...
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          socket?.emit('online:queue_leave');
-                          setPhase('lobby');
-                        }}
-                        className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
-                      >
-                        Cancel Search
-                      </button>
+                      <p className="text-xs text-[var(--text-secondary)]">
+                        Auto-matching with an Elo Rival in{' '}
+                        <strong className="font-mono-tabular text-white">{queueCountdown}s</strong> if no human joins.
+                      </p>
+                      <div className="flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void triggerBotFallback()}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent-green)] hover:bg-[var(--accent-green-hover)] text-xs font-extrabold text-white cursor-pointer"
+                        >
+                          <Bot className="w-3.5 h-3.5" />
+                          <span>Match Elo Rival Now</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCancelQueue()}
+                          className="px-3.5 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                      </div>
                     </div>
                   ) : (
                     <button
                       type="button"
-                      disabled={!connected}
-                      onClick={() =>
-                        socket?.emit('online:queue_join', {
-                          timeControl: selectedTc,
-                          rated,
-                        })
-                      }
+                      disabled={busy}
+                      onClick={() => void handleFindOnlineOpponent()}
                       className="w-full py-3.5 rounded-xl bg-[var(--accent-green)] hover:bg-[var(--accent-green-hover)] text-white font-extrabold text-base shadow-lg cursor-pointer disabled:opacity-50"
                     >
-                      Find Online Opponent
+                      {busy ? 'Joining Queue...' : 'Find Online Opponent'}
                     </button>
                   )}
                 </>
@@ -572,18 +808,20 @@ export default function PlayOnlinePage() {
                       <div className="text-xs text-[var(--text-muted)] animate-pulse">
                         Waiting for friend to join...
                       </div>
+                      <button
+                        type="button"
+                        onClick={() => setPhase('lobby')}
+                        className="px-3 py-1.5 rounded-lg bg-white/10 text-xs font-bold text-white cursor-pointer"
+                      >
+                        Cancel
+                      </button>
                     </div>
                   ) : (
                     <>
                       <button
                         type="button"
-                        disabled={!connected}
-                        onClick={() =>
-                          socket?.emit('online:room_create', {
-                            timeControl: selectedTc,
-                            rated,
-                          })
-                        }
+                        disabled={busy}
+                        onClick={() => void handleCreateRoom()}
                         className="w-full py-3 rounded-xl bg-[var(--accent-green)] hover:bg-[var(--accent-green-hover)] text-white font-extrabold text-sm cursor-pointer disabled:opacity-50"
                       >
                         Create Challenge Code
@@ -599,10 +837,8 @@ export default function PlayOnlinePage() {
                         />
                         <button
                           type="button"
-                          disabled={!connected || !joinCodeInput.trim()}
-                          onClick={() =>
-                            socket?.emit('online:room_join', { code: joinCodeInput.trim() })
-                          }
+                          disabled={busy || !joinCodeInput.trim()}
+                          onClick={() => void handleJoinRoom()}
                           className="px-4 py-2.5 rounded-xl bg-[var(--bg-panel-elevated)] hover:bg-[var(--bg-panel-hover)] text-white text-sm font-bold cursor-pointer disabled:opacity-40"
                         >
                           Join
@@ -644,7 +880,7 @@ export default function PlayOnlinePage() {
                       </span>
                       <button
                         type="button"
-                        onClick={() => gameId && socket?.emit('online:draw_accept', { gameId })}
+                        onClick={() => void sendMatchAction('draw_accept')}
                         className="px-3 py-1.5 rounded-lg bg-[#f5b642] text-black text-xs font-extrabold cursor-pointer"
                       >
                         Accept Draw
@@ -655,7 +891,7 @@ export default function PlayOnlinePage() {
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => gameId && socket?.emit('online:draw_offer', { gameId })}
+                      onClick={() => void sendMatchAction('draw_offer')}
                       className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-[var(--bg-panel)] hover:bg-[var(--bg-panel-elevated)] border border-white/10 text-xs font-bold text-white cursor-pointer"
                     >
                       <Handshake className="w-4 h-4" />
@@ -663,7 +899,7 @@ export default function PlayOnlinePage() {
                     </button>
                     <button
                       type="button"
-                      onClick={() => gameId && socket?.emit('online:resign', { gameId })}
+                      onClick={() => void sendMatchAction('resign')}
                       className="flex items-center justify-center gap-1.5 py-2.5 rounded-xl bg-[#ca3431]/20 hover:bg-[#ca3431]/35 border border-[#ca3431]/30 text-xs font-bold text-[#ff8785] cursor-pointer"
                     >
                       <Flag className="w-4 h-4" />
@@ -693,8 +929,8 @@ export default function PlayOnlinePage() {
                     <form
                       onSubmit={(e) => {
                         e.preventDefault();
-                        if (!chatInput.trim() || !gameId) return;
-                        socket?.emit('online:chat', { gameId, text: chatInput.trim() });
+                        if (!chatInput.trim()) return;
+                        void sendMatchAction('chat', { text: chatInput.trim() });
                         setChatInput('');
                       }}
                       className="flex border-t border-white/8"

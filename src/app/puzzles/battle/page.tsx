@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
 import {
   Bot,
@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { UserAvatar } from '@/components/BotAvatar';
-import { useAuth, useSocket } from '@/components/providers';
+import { useAuth } from '@/components/providers';
 import { PuzzleComboBar } from '@/components/PuzzleComboBar';
 import { soundFX } from '@/components/SoundEffects';
 import { UltimateBoard } from '@/components/UltimateBoard';
@@ -21,41 +21,40 @@ import { fenToState } from '@/engine/notation';
 import { applyMove } from '@/engine/rules';
 import { GameState, Move, PuzzleRecord } from '@/engine/types';
 import { cn, formatClock } from '@/lib/utils';
+import type { BattleMatchRecord, BattlePlayerState } from '@/server/battleStore';
 
-interface BattleCompetitorState {
-  userId: string;
-  username: string;
-  elo: number;
-  avatarColor: string;
-  isBot: boolean;
-  score: number;
-  strikes: number;
-  puzzleIndex: number;
-  results: boolean[];
-  finished: boolean;
+const QUEUE_FALLBACK_SEC = 5;
+
+function getOrCreateClientId(): string {
+  if (typeof window === 'undefined') return 'ssr_battle';
+  const existing = sessionStorage.getItem('uxo_tab_client_id');
+  if (existing) return existing;
+  const fresh = `cli_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+  sessionStorage.setItem('uxo_tab_client_id', fresh);
+  return fresh;
 }
 
-const BATTLE_DURATION_MS = 180_000;
-
 export default function PuzzleBattlePage() {
-  const { user, refreshUser } = useAuth();
-  const { socket, connected } = useSocket();
+  const { refreshUser } = useAuth();
+  const [clientId, setClientId] = useState<string>('cli_init');
 
   const [phase, setPhase] = useState<'lobby' | 'queued' | 'waiting_room' | 'playing' | 'summary'>('lobby');
+  const [ticketId, setTicketId] = useState<string | null>(null);
+  const [queueCountdown, setQueueCountdown] = useState(QUEUE_FALLBACK_SEC);
   const [roomCode, setRoomCode] = useState('');
   const [joinInput, setJoinInput] = useState('');
   const [copied, setCopied] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [localBotMode, setLocalBotMode] = useState(false);
+  const [busy, setBusy] = useState(false);
 
   // Active battle state
   const [battleId, setBattleId] = useState<string | null>(null);
   const [yourRole, setYourRole] = useState<'A' | 'B'>('A');
-  const [playerA, setPlayerA] = useState<BattleCompetitorState | null>(null);
-  const [playerB, setPlayerB] = useState<BattleCompetitorState | null>(null);
+  const [playerA, setPlayerA] = useState<BattlePlayerState | null>(null);
+  const [playerB, setPlayerB] = useState<BattlePlayerState | null>(null);
   const [puzzles, setPuzzles] = useState<PuzzleRecord[]>([]);
   const [endsAt, setEndsAt] = useState<number>(0);
-  const [remainingMs, setRemainingMs] = useState<number>(BATTLE_DURATION_MS);
+  const [remainingMs, setRemainingMs] = useState<number>(180_000);
   const [winnerId, setWinnerId] = useState<string | null>(null);
 
   // Local puzzle step state
@@ -64,269 +63,261 @@ export default function PuzzleBattlePage() {
   const [isAutoReplying, setIsAutoReplying] = useState(false);
   const [wrongFlash, setWrongFlash] = useState<Move | null>(null);
 
-  const botTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const finishedRef = useRef(false);
+  useEffect(() => {
+    setClientId(getOrCreateClientId());
+  }, []);
 
   const me = yourRole === 'A' ? playerA : playerB;
   const opp = yourRole === 'A' ? playerB : playerA;
   const currentPuzzle = me && puzzles[me.puzzleIndex] ? puzzles[me.puzzleIndex] : null;
 
-  const finalizeLocalBattle = useCallback(
-    (finalA: BattleCompetitorState, finalB: BattleCompetitorState) => {
-      if (finishedRef.current) return;
-      finishedRef.current = true;
-      if (botTimerRef.current) clearTimeout(botTimerRef.current);
+  const enterBattle = useCallback((battle: BattleMatchRecord, role: 'A' | 'B') => {
+    setErrorMsg(null);
+    setTicketId(null);
+    setBattleId(battle.id);
+    setYourRole(role);
+    setPuzzles(battle.puzzles);
+    setPlayerA(battle.playerA);
+    setPlayerB(battle.playerB);
+    setEndsAt(battle.endsAt);
+    setRemainingMs(Math.max(0, battle.endsAt - Date.now()));
+    setWinnerId(battle.winnerId);
+    if (battle.puzzles[0]) {
+      setState(fenToState(battle.puzzles[0].fen));
+      setStepIdx(0);
+    }
+    setIsAutoReplying(false);
+    setPhase('playing');
+    soundFX.playCapture();
+  }, []);
 
-      let winId = 'draw';
-      if (finalA.score > finalB.score) winId = finalA.userId;
-      else if (finalB.score > finalA.score) winId = finalB.userId;
-      else if (finalA.strikes < finalB.strikes) winId = finalA.userId;
-      else if (finalB.strikes < finalA.strikes) winId = finalB.userId;
-
-      setWinnerId(winId);
-      setPlayerA(finalA);
-      setPlayerB(finalB);
-      setPhase('summary');
-      soundFX.playWin();
-
-      const wonBool = winId === 'draw' ? null : winId === finalA.userId;
-      void fetch('/api/puzzles/rush', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'battle',
-          score: finalA.score,
-          strikes: finalA.strikes,
-          opponentName: finalB.username,
-          opponentScore: finalB.score,
-          won: wonBool,
-          details: { myResults: finalA.results, oppResults: finalB.results },
-        }),
-      })
-        .then(() => refreshUser())
-        .catch(() => {});
+  const applyServerBattle = useCallback(
+    (battle: BattleMatchRecord) => {
+      setPlayerA(battle.playerA);
+      setPlayerB(battle.playerB);
+      if (battle.status === 'finished') {
+        setWinnerId(battle.winnerId);
+        setPhase((prev) => {
+          if (prev !== 'summary') {
+            soundFX.playWin();
+            void refreshUser();
+          }
+          return 'summary';
+        });
+      }
     },
     [refreshUser]
   );
 
-  // Timer loop
-  useEffect(() => {
-    if (phase !== 'playing') return;
-    const interval = setInterval(() => {
-      const rem = Math.max(0, endsAt - Date.now());
-      setRemainingMs(rem);
-      if (localBotMode && rem <= 0 && playerA && playerB && !finishedRef.current) {
-        clearInterval(interval);
-        finalizeLocalBattle(playerA, playerB);
-      }
-    }, 250);
-    return () => clearInterval(interval);
-  }, [phase, endsAt, localBotMode, playerA, playerB, finalizeLocalBattle]);
-
-  // Local Rival Bot turn scheduler (used when Socket.IO is unavailable on serverless hosting)
-  useEffect(() => {
-    if (!localBotMode || phase !== 'playing' || !playerA || !playerB || finishedRef.current) return;
-
-    // Early finish checks matching server logic
-    if (
-      (playerA.finished && playerB.finished) ||
-      (playerA.finished && playerB.score > playerA.score) ||
-      (playerB.finished && playerA.score > playerB.score)
-    ) {
-      finalizeLocalBattle(playerA, playerB);
-      return;
-    }
-
-    if (playerB.finished) return;
-    const botPuzzle = puzzles[playerB.puzzleIndex];
-    if (!botPuzzle) return;
-
-    const diffRatio = Math.max(0.5, botPuzzle.rating / Math.max(600, playerB.elo));
-    const delayMs = 4500 + diffRatio * 3400 + Math.random() * 3500;
-
-    botTimerRef.current = setTimeout(() => {
-      if (finishedRef.current) return;
-      const failChance = Math.min(0.45, Math.max(0.06, (botPuzzle.rating - playerB.elo + 150) / 1400));
-      const solved = Math.random() >= failChance;
-
-      const nextStrikes = playerB.strikes + (solved ? 0 : 1);
-      const nextIndex = playerB.puzzleIndex + 1;
-      const nextB: BattleCompetitorState = {
-        ...playerB,
-        score: playerB.score + (solved ? 1 : 0),
-        strikes: nextStrikes,
-        puzzleIndex: nextIndex,
-        results: [...playerB.results, solved],
-        finished: nextStrikes >= 3 || nextIndex >= puzzles.length,
-      };
-      setPlayerB(nextB);
-    }, delayMs);
-
-    return () => {
-      if (botTimerRef.current) clearTimeout(botTimerRef.current);
-    };
-  }, [localBotMode, phase, playerA, playerB, puzzles, finalizeLocalBattle]);
-
-  // Socket.IO events (when connected to custom Node server)
-  useEffect(() => {
-    if (!socket) return;
-
-    const onQueued = () => {
-      setErrorMsg(null);
-      setPhase('queued');
-    };
-
-    const onRoomCreated = (data: { code: string }) => {
-      setErrorMsg(null);
-      setRoomCode(data.code);
-      setPhase('waiting_room');
-    };
-
-    const onStarted = (data: {
-      battleId: string;
-      yourRole: 'A' | 'B';
-      endsAt: number;
-      puzzles: PuzzleRecord[];
-      playerA: BattleCompetitorState;
-      playerB: BattleCompetitorState;
-    }) => {
-      setErrorMsg(null);
-      setLocalBotMode(false);
-      finishedRef.current = false;
-      setBattleId(data.battleId);
-      setYourRole(data.yourRole);
-      setEndsAt(data.endsAt);
-      setRemainingMs(Math.max(0, data.endsAt - Date.now()));
-      setPuzzles(data.puzzles);
-      setPlayerA(data.playerA);
-      setPlayerB(data.playerB);
-      setWinnerId(null);
-      if (data.puzzles[0]) {
-        setState(fenToState(data.puzzles[0].fen));
-        setStepIdx(0);
-      }
-      setPhase('playing');
-      soundFX.playCapture();
-    };
-
-    const onUpdate = (data: {
-      battleId: string;
-      playerA: BattleCompetitorState;
-      playerB: BattleCompetitorState;
-    }) => {
-      setPlayerA(data.playerA);
-      setPlayerB(data.playerB);
-    };
-
-    const onOver = (data: {
-      winnerId: string;
-      playerA: BattleCompetitorState;
-      playerB: BattleCompetitorState;
-    }) => {
-      setWinnerId(data.winnerId);
-      setPlayerA(data.playerA);
-      setPlayerB(data.playerB);
-      setPhase('summary');
-      soundFX.playWin();
-      void refreshUser();
-    };
-
-    const onError = (data: { message: string }) => {
-      setErrorMsg(data.message);
-    };
-
-    socket.on('battle:queued', onQueued);
-    socket.on('battle:room_created', onRoomCreated);
-    socket.on('battle:started', onStarted);
-    socket.on('battle:update', onUpdate);
-    socket.on('battle:over', onOver);
-    socket.on('battle:error', onError);
-
-    return () => {
-      socket.off('battle:queued', onQueued);
-      socket.off('battle:room_created', onRoomCreated);
-      socket.off('battle:started', onStarted);
-      socket.off('battle:update', onUpdate);
-      socket.off('battle:over', onOver);
-      socket.off('battle:error', onError);
-    };
-  }, [socket, refreshUser]);
-
-  const startLocalRivalBotBattle = async () => {
-    setErrorMsg(null);
+  const triggerRivalBotBattle = useCallback(async () => {
+    setBusy(true);
     try {
-      const res = await fetch('/api/puzzles/rush?count=40', { cache: 'no-store' });
-      const data = (await res.json()) as { puzzles?: PuzzleRecord[] };
-      const deck = (data.puzzles ?? []).sort((a, b) => a.rating - b.rating);
-      if (deck.length === 0) {
-        setErrorMsg('No puzzles available.');
+      const res = await fetch('/api/battle/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'bot_fallback', clientId, ticketId }),
+      });
+      const data = (await res.json()) as {
+        battle?: BattleMatchRecord;
+        yourRole?: 'A' | 'B';
+        error?: string;
+      };
+      if (data.battle && data.yourRole) {
+        enterBattle(data.battle, data.yourRole);
+      } else if (data.error) {
+        setErrorMsg(data.error);
+        setPhase('lobby');
+      }
+    } catch {
+      setErrorMsg('Could not start Rival Bot battle.');
+      setPhase('lobby');
+    } finally {
+      setBusy(false);
+    }
+  }, [clientId, ticketId, enterBattle]);
+
+  // Queue polling + 5s Rival Bot auto-match
+  useEffect(() => {
+    if (phase !== 'queued' || !ticketId) return;
+    let cancelled = false;
+    const poll = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          `/api/battle/queue?ticketId=${encodeURIComponent(ticketId)}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json()) as {
+          status: 'queued' | 'matched' | 'expired';
+          waitedMs?: number;
+          battle?: BattleMatchRecord;
+          yourRole?: 'A' | 'B';
+        };
+        if (cancelled) return;
+        if (data.status === 'matched' && data.battle && data.yourRole) {
+          enterBattle(data.battle, data.yourRole);
+        } else if (data.status === 'queued') {
+          const left = Math.max(0, QUEUE_FALLBACK_SEC - Math.floor((data.waitedMs ?? 0) / 1000));
+          setQueueCountdown(left);
+          if (left <= 0) {
+            clearInterval(poll);
+            void triggerRivalBotBattle();
+          }
+        }
+      } catch {
+        // retry next tick
+      }
+    }, 850);
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+    };
+  }, [phase, ticketId, enterBattle, triggerRivalBotBattle]);
+
+  // Friend room polling
+  useEffect(() => {
+    if (phase !== 'waiting_room' || !roomCode) return;
+    let cancelled = false;
+    const poll = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(
+          `/api/battle/room?code=${encodeURIComponent(roomCode)}`,
+          { cache: 'no-store' }
+        );
+        const data = (await res.json()) as {
+          status: 'waiting' | 'matched' | 'not_found';
+          battle?: BattleMatchRecord;
+          yourRole?: 'A' | 'B';
+        };
+        if (cancelled) return;
+        if (data.status === 'matched' && data.battle && data.yourRole) {
+          enterBattle(data.battle, data.yourRole);
+        }
+      } catch {
+        // ignore
+      }
+    }, 1000);
+    return () => {
+      cancelled = true;
+      clearInterval(poll);
+    };
+  }, [phase, roomCode, enterBattle]);
+
+  // Active battle polling (opponent progress + timer check)
+  useEffect(() => {
+    if (phase !== 'playing' || !battleId) return;
+    let cancelled = false;
+
+    const clockTick = setInterval(() => {
+      setRemainingMs(Math.max(0, endsAt - Date.now()));
+    }, 250);
+
+    const syncPoll = setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const res = await fetch(`/api/battle/${encodeURIComponent(battleId)}`, {
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { battle?: BattleMatchRecord };
+        if (data.battle && !cancelled) {
+          applyServerBattle(data.battle);
+        }
+      } catch {
+        // ignore
+      }
+    }, 900);
+
+    return () => {
+      cancelled = true;
+      clearInterval(clockTick);
+      clearInterval(syncPoll);
+    };
+  }, [phase, battleId, endsAt, applyServerBattle]);
+
+  const handleFindOpponent = async () => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/battle/queue', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'join', clientId }),
+      });
+      const data = (await res.json()) as {
+        status?: 'queued' | 'matched';
+        ticketId?: string;
+        battle?: BattleMatchRecord;
+        yourRole?: 'A' | 'B';
+        error?: string;
+      };
+      if (!res.ok) {
+        setErrorMsg(data.error ?? 'Queue error.');
         return;
       }
-
-      const myElo = user?.eloPuzzle ?? 1200;
-      const rivalNames = ['Rival_Elena', 'Rival_Viktor', 'Rival_Nadia', 'Rival_Sven', 'Rival_Emir'];
-      const rivalName = rivalNames[Math.floor(Math.random() * rivalNames.length)];
-      const rivalElo = Math.max(750, Math.min(2200, myElo + Math.floor(Math.random() * 140) - 70));
-
-      const compA: BattleCompetitorState = {
-        userId: user?.id ?? 'local_player',
-        username: user?.username ?? 'You',
-        elo: myElo,
-        avatarColor: user?.avatarColor ?? '#81b64c',
-        isBot: false,
-        score: 0,
-        strikes: 0,
-        puzzleIndex: 0,
-        results: [],
-        finished: false,
-      };
-      const compB: BattleCompetitorState = {
-        userId: 'rival_bot',
-        username: rivalName,
-        elo: rivalElo,
-        avatarColor: '#e68a2e',
-        isBot: true,
-        score: 0,
-        strikes: 0,
-        puzzleIndex: 0,
-        results: [],
-        finished: false,
-      };
-
-      finishedRef.current = false;
-      setLocalBotMode(true);
-      setBattleId(`local_${Date.now()}`);
-      setYourRole('A');
-      setPuzzles(deck);
-      setPlayerA(compA);
-      setPlayerB(compB);
-      setWinnerId(null);
-      const endTs = Date.now() + BATTLE_DURATION_MS;
-      setEndsAt(endTs);
-      setRemainingMs(BATTLE_DURATION_MS);
-      setState(fenToState(deck[0].fen));
-      setStepIdx(0);
-      setIsAutoReplying(false);
-      setPhase('playing');
-      soundFX.playCapture();
+      if (data.status === 'matched' && data.battle && data.yourRole) {
+        enterBattle(data.battle, data.yourRole);
+      } else if (data.ticketId) {
+        setTicketId(data.ticketId);
+        setQueueCountdown(QUEUE_FALLBACK_SEC);
+        setPhase('queued');
+      }
     } catch {
-      setErrorMsg('Failed to initialize Puzzle Battle deck.');
+      setErrorMsg('Network error joining queue.');
+    } finally {
+      setBusy(false);
     }
   };
 
-  const handleStartBotClick = () => {
-    if (connected && socket) {
-      socket.emit('battle:start_bot');
-    } else {
-      void startLocalRivalBotBattle();
+  const handleCreateRoom = async () => {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/battle/room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'create', clientId }),
+      });
+      const data = (await res.json()) as { code?: string; error?: string };
+      if (!res.ok || !data.code) {
+        setErrorMsg(data.error ?? 'Failed to create battle room.');
+        return;
+      }
+      setRoomCode(data.code);
+      setPhase('waiting_room');
+    } catch {
+      setErrorMsg('Network error creating room.');
+    } finally {
+      setBusy(false);
     }
   };
 
-  const handleFindOpponentClick = () => {
-    if (connected && socket) {
-      socket.emit('battle:queue');
-    } else {
-      void startLocalRivalBotBattle();
+  const handleJoinRoom = async () => {
+    const code = joinInput.trim().toUpperCase();
+    if (!code) return;
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const res = await fetch('/api/battle/room', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'join', code, clientId }),
+      });
+      const data = (await res.json()) as {
+        battle?: BattleMatchRecord;
+        yourRole?: 'A' | 'B';
+        error?: string;
+      };
+      if (!res.ok || !data.battle || !data.yourRole) {
+        setErrorMsg(data.error ?? 'Could not join battle room.');
+        return;
+      }
+      enterBattle(data.battle, data.yourRole);
+    } catch {
+      setErrorMsg('Network error joining battle room.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -338,29 +329,18 @@ export default function PuzzleBattlePage() {
     }
   };
 
-  const submitMyPuzzleResult = (myIdx: number, solved: boolean) => {
-    if (localBotMode && playerA) {
-      const nextStrikes = playerA.strikes + (solved ? 0 : 1);
-      const nextIdx = myIdx + 1;
-      const nextA: BattleCompetitorState = {
-        ...playerA,
-        score: playerA.score + (solved ? 1 : 0),
-        strikes: nextStrikes,
-        puzzleIndex: nextIdx,
-        results: [...playerA.results, solved],
-        finished: nextStrikes >= 3 || nextIdx >= puzzles.length,
-      };
-      setPlayerA(nextA);
-      if (!nextA.finished) loadPuzzleAt(nextIdx);
-      return;
-    }
-
-    socket?.emit('battle:submit_puzzle', {
-      battleId,
-      puzzleIndex: myIdx,
-      solved,
-    });
+  const submitMyPuzzleResult = async (myIdx: number, solved: boolean) => {
+    if (!battleId) return;
     loadPuzzleAt(myIdx + 1);
+    const res = await fetch(`/api/battle/${encodeURIComponent(battleId)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, puzzleIndex: myIdx, solved }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { battle?: BattleMatchRecord };
+      if (data.battle) applyServerBattle(data.battle);
+    }
   };
 
   const handleCellClick = (move: Move) => {
@@ -387,10 +367,9 @@ export default function PuzzleBattlePage() {
 
     if ((move.board === expected.board && move.cell === expected.cell) || isFinalMoveWin) {
       const nextStep = stepIdx + 1;
-
       if (nextStep >= currentPuzzle.solutionMoves.length || isFinalMoveWin) {
         soundFX.playPuzzleCorrect();
-        submitMyPuzzleResult(me.puzzleIndex, true);
+        void submitMyPuzzleResult(me.puzzleIndex, true);
         return;
       }
 
@@ -413,7 +392,7 @@ export default function PuzzleBattlePage() {
       const myIdx = me.puzzleIndex;
       setTimeout(() => {
         setWrongFlash(null);
-        submitMyPuzzleResult(myIdx, false);
+        void submitMyPuzzleResult(myIdx, false);
       }, 330);
     }
   };
@@ -434,15 +413,8 @@ export default function PuzzleBattlePage() {
                 </p>
               </div>
             </div>
-            <span
-              className={cn(
-                'text-[11px] font-bold px-2.5 py-0.5 rounded-full',
-                connected
-                  ? 'bg-[var(--accent-green-dim)] text-[var(--accent-green)]'
-                  : 'bg-[#5c8bb0]/20 text-[#93c5fd]'
-              )}
-            >
-              {connected ? 'Live PvP + Bot' : 'Rival Bot Ready'}
+            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-[var(--accent-green-dim)] text-[var(--accent-green)]">
+              Online Arena Ready
             </span>
           </div>
 
@@ -456,18 +428,34 @@ export default function PuzzleBattlePage() {
             <div className="rounded-xl bg-[var(--bg-sidebar)] border border-[var(--accent-green)]/40 p-6 text-center space-y-3">
               <Loader2 className="w-7 h-7 animate-spin text-[var(--accent-green)] mx-auto" />
               <div className="text-sm font-bold text-white">
-                Matching opponent... (auto-pairs with an Elo Rival Bot in 5s if queue is quiet)
+                Matching opponent... (auto-pairs with an Elo Rival Bot in{' '}
+                <strong className="font-mono-tabular">{queueCountdown}s</strong>)
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  socket?.emit('battle:cancel');
-                  setPhase('lobby');
-                }}
-                className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
-              >
-                Cancel
-              </button>
+              <div className="flex items-center justify-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void triggerRivalBotBattle()}
+                  className="px-4 py-2 rounded-lg bg-[var(--accent-green)] text-xs font-extrabold text-white cursor-pointer"
+                >
+                  Start vs Rival Bot Now
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const t = ticketId;
+                    setTicketId(null);
+                    setPhase('lobby');
+                    await fetch('/api/battle/queue', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ action: 'leave', ticketId: t }),
+                    }).catch(() => {});
+                  }}
+                  className="px-4 py-2 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold text-white cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </div>
             </div>
           ) : phase === 'waiting_room' ? (
             <div className="rounded-xl bg-[var(--bg-sidebar)] border border-[#f5b642]/40 p-6 text-center space-y-3">
@@ -494,23 +482,32 @@ export default function PuzzleBattlePage() {
               <div className="text-xs text-[var(--text-muted)] animate-pulse">
                 Waiting for challenger to join...
               </div>
+              <button
+                type="button"
+                onClick={() => setPhase('lobby')}
+                className="px-3 py-1.5 rounded-lg bg-white/10 text-xs font-bold text-white cursor-pointer"
+              >
+                Cancel
+              </button>
             </div>
           ) : (
             <div className="space-y-3">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <button
                   type="button"
-                  onClick={handleFindOpponentClick}
-                  className="py-3.5 px-4 rounded-xl bg-[var(--accent-green)] hover:bg-[var(--accent-green-hover)] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+                  disabled={busy}
+                  onClick={() => void handleFindOpponent()}
+                  className="py-3.5 px-4 rounded-xl bg-[var(--accent-green)] hover:bg-[var(--accent-green-hover)] text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
                 >
                   <Swords className="w-4.5 h-4.5" />
-                  <span>{connected ? 'Find Battle Opponent' : 'Quick Rival Battle'}</span>
+                  <span>Find Battle Opponent</span>
                 </button>
 
                 <button
                   type="button"
-                  onClick={handleStartBotClick}
-                  className="py-3.5 px-4 rounded-xl bg-[#e68a2e] hover:opacity-90 text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer shadow-lg"
+                  disabled={busy}
+                  onClick={() => void triggerRivalBotBattle()}
+                  className="py-3.5 px-4 rounded-xl bg-[#e68a2e] hover:opacity-90 text-white font-extrabold text-sm flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50 shadow-lg"
                 >
                   <Bot className="w-4.5 h-4.5" />
                   <span>Battle Rival Bot Now</span>
@@ -518,15 +515,14 @@ export default function PuzzleBattlePage() {
               </div>
 
               <div className="border-t border-white/8 pt-4 space-y-2.5">
-                <div className="flex items-center justify-between text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
-                  <span>Challenge a Friend (Socket.IO Live)</span>
-                  {!connected && <span className="text-[10px] normal-case text-[#93c5fd]">Requires Node server</span>}
+                <div className="text-xs font-bold uppercase tracking-wider text-[var(--text-muted)]">
+                  Challenge a Friend
                 </div>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <button
                     type="button"
-                    disabled={!connected}
-                    onClick={() => socket?.emit('battle:create_room')}
+                    disabled={busy}
+                    onClick={() => void handleCreateRoom()}
                     className="px-4 py-2.5 rounded-xl bg-[var(--bg-panel-elevated)] hover:bg-[var(--bg-panel-hover)] text-white text-xs font-bold cursor-pointer disabled:opacity-40"
                   >
                     Create Battle Code
@@ -541,8 +537,8 @@ export default function PuzzleBattlePage() {
                     />
                     <button
                       type="button"
-                      disabled={!connected || !joinInput.trim()}
-                      onClick={() => socket?.emit('battle:join_room', { code: joinInput.trim() })}
+                      disabled={busy || !joinInput.trim()}
+                      onClick={() => void handleJoinRoom()}
                       className="px-4 py-2 rounded-xl bg-[#5c8bb0] hover:opacity-90 text-white text-xs font-bold cursor-pointer disabled:opacity-40"
                     >
                       Join

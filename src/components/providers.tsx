@@ -91,6 +91,14 @@ export function Providers({ children }: { children: React.ReactNode }) {
   }, [applyThemeDom, refreshUser]);
 
   const initSocket = useCallback(() => {
+    if (typeof window === 'undefined') return null;
+    const isLocalHost =
+      window.location.hostname === 'localhost' ||
+      window.location.hostname === '127.0.0.1';
+    if (!isLocalHost) {
+      setConnected(false);
+      return null;
+    }
     const s = io({
       path: '/socket.io',
       withCredentials: true,
@@ -105,12 +113,12 @@ export function Providers({ children }: { children: React.ReactNode }) {
     return s;
   }, []);
 
-  // Connect Socket.IO after initial auth cookie check
+  // Connect Socket.IO after initial auth cookie check (local Node server only)
   useEffect(() => {
     if (loading) return;
     const s = initSocket();
     return () => {
-      s.disconnect();
+      s?.disconnect();
     };
   }, [loading, initSocket]);
 
